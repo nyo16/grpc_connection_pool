@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **Scoped lock-free execution (`with_channel/1,2,3`):** Tracks live in-flight streams and EWMA latency in cache-line-padded `:atomics` (zero GenServer calls), with per-channel `max_streams` admission control, passive outlier circuit breaking (`pool.circuit_breaker`), and automatic `UNAVAILABLE` retries (`retry: true | N`).
+- **Graceful draining (`drain/1,2` & `GrpcConnectionPool.Drainer`):** Immediately rejects new checkouts with `{:error, :draining}` and waits for in-flight `with_channel` RPCs to finish before shutdown. `GrpcConnectionPool.Drainer` drops directly into an application supervision tree (after the pool) with `shutdown: timeout + 5_000`, supporting single or concurrent multi-pool draining.
+- **5 new selection strategies:** `:sharded_round_robin` (per-scheduler 64-byte-padded `:atomics`), `:scheduler_affinity` (zero atomic writes), `:least_in_flight` (P2C over live active streams), `:peak_ewma` (Finagle/Linkerd `ewma_us * (in_flight + 1)`), and `:consistent_hash` (Jump Consistent Hash + `key:` routing option on `get_channel/2` and `with_channel/3`).
+- **Opt-in zero-copy `:persistent_term` storage backend (`pool: [storage: :persistent_term]`):** Stores channels as a flat tuple in `:persistent_term` for zero-ETS-lookup, zero-copy reads (6.18M ips / 112 B/call in benchmarks).
+- **Multi-adapter (`GRPC.Client.Adapters.Mint` & `Gun`) & direct adapter connections:** Workers connect directly via the configured adapter (`ref: nil`), eliminating redundant per-worker `GRPC.Client.Connection` GenServers and the `:sys.get_state/2` Gun introspection hack, and handling Mint HTTP/2 `GOAWAY` drain signals.
+- **Proactive rotation, elastic autoscaling, multi-endpoint & gRPC health checks:** Added jittered `max_connection_age` make-before-break rotation, utilization-based `pool.autoscaling`, multi-endpoint `endpoint.endpoints`, and optional `grpc.health.v1.Health/Check` probing (`connection.health_check_service`).
+- **Optional `GrpcConnectionPool.Strategy` callbacks:** `select_with_context/3`, `on_slot_added/2`, `on_slot_removed/2`, and `on_slot_moved/3`.
+
+### Changed
+- **Hot-path `:ets` optimization:** Strips `channel.cred` before storing channels (avoiding per-call deep copies of TLS CA bundles), uses integer keys + `:ets.lookup_element/4` + `:atomics` channel count + ETS `tid()`, and drops the unused 3rd timestamp tuple element (4.61M ips, >2x faster than v0.3.0).
+- **Supervision tree upgraded to `:rest_for_one` with `PoolCoordinator`:** Guarantees clean recovery if `PoolState` or `Registry` restarts, clean reverse-order teardown on `Pool.stop/1`, and serialized scaling/resizing (preferring disconnected/idle workers on `scale_down/2`).
+- **`await_ready/2`** now uses instant waiter notification in `PoolState` instead of 50ms polling.
+- **Dependencies updated:** `cowlib` 2.22.0 → 2.23.0, `cowboy` 2.21.0 → 2.22.0, `ranch` 2.4.0 → 2.5.0, `mint` 1.11.0 → 1.12.0, `hpax` 1.1.0 → 1.1.1.
+
+### Fixed
+- **Connection, ETS, and `:persistent_term` leaks on `stop/1` and `scale_down/2`:** Added `Process.flag(:trap_exit, true)` in `Worker` and `PoolState` so `terminate/2` reliably disconnects sockets, unregisters slots, and erases `:persistent_term` keys; added worker PID monitors in `PoolState` for crash-safe slot cleanup.
+- **Hole-free slot compaction:** `PoolState` now overwrites the freed slot before updating `:channel_count` and deleting the tail slot, eliminating spurious `{:error, :not_connected}` races.
+- **`ping_interval: nil`** now actually disables periodic health checks instead of falling back to `25_000`.
+- **`Config.default_production_ssl/0`** now ensures `:public_key` is loaded before checking `function_exported?/3`.
+- **`%GrpcConnectionPool.Config{}`** struct defaults now include `telemetry_sample_rate: 1` and `storage: :ets`; invalid pool sizes (`size: 0`) and backoff/autoscaling ranges are rejected in `Config.new/1`.
+- **`PowerOfTwo`** uniform pair-selection bias (`rem(i + 1, count)` was 2x more likely) fixed and counters padded to 64-byte cache lines with compaction/reconnect synchronization.
+- **`TelemetryReporter`** now reads live `expected_size` from ETS instead of reporting the stale initial size after scaling.
+
+## [0.5.5]
+
 ### Security
 - **Transitive security floors are now declared**: `{:cowlib, ">= 2.21.0"}` (via gun;
   fixes CVE-2026-43969) and `{:protobuf, ">= 0.17.1"}` (via grpc_core; fixes

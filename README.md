@@ -4,62 +4,45 @@
 [![Documentation](https://img.shields.io/badge/docs-hexdocs-purple.svg)](https://hexdocs.pm/grpc_connection_pool/)
 [![License](https://img.shields.io/hexpm/l/grpc_connection_pool.svg)](LICENSE)
 
-A high-performance gRPC connection pooling library for Elixir with zero-GenServer-call hot path, pluggable selection strategies, and automatic health monitoring.
+A high-performance gRPC connection pooling library for Elixir with a zero-GenServer-call hot path, pluggable selection strategies, lock-free in-flight stream tracking, graceful shutdown draining, and multi-adapter support (`Gun` and `Mint`).
 
 ## Overview
 
-GrpcConnectionPool was extracted from a production Pub/Sub gRPC client and optimized for maximum throughput. The hot path (`get_channel`) does **zero GenServer calls** — channels are stored in ETS for O(1) indexed access with lock-free atomics-based round-robin.
+`GrpcConnectionPool` was extracted from a production Pub/Sub gRPC client and engineered for maximum multi-core BEAM throughput. Both `get_channel/1,2` (checkout-free) and `with_channel/2,3` (scoped with lock-free in-flight tracking) perform **zero GenServer calls**.
 
 ### Key Features
 
-- **Zero GenServer.call hot path** — 2M+ ops/sec single-process throughput
-- **Pluggable strategies** — round-robin (atomics), random, power-of-two-choices, or custom
-- **O(1) channel selection** — constant time regardless of pool size
-- **`:persistent_term` config** — zero-copy reads for configuration
-- **Health monitoring** — automatic connection health checks and recovery
-- **Connection warming** — periodic pings to prevent idle connection timeouts
-- **Exponential backoff** — configurable retry with jitter
-- **Multiple pools** — support for multiple named pools serving different services
-- **Dynamic scaling** — `scale_up/2`, `scale_down/2`, `resize/2` at runtime
-- **`await_ready/2`** — block until pool has connections, useful for startup
-- **Rich telemetry** — comprehensive events for observability
+- **Zero GenServer.call hot path** — Direct `:ets.lookup_element/4` (with TLS credentials stripped) or opt-in zero-copy `:persistent_term` channel reads
+- **8 built-in selection strategies** — `:round_robin`, `:sharded_round_robin`, `:scheduler_affinity`, `:random`, `:power_of_two`, `:least_in_flight`, `:peak_ewma`, `:consistent_hash`, plus custom `GrpcConnectionPool.Strategy` modules
+- **Scoped lock-free execution (`with_channel/2,3`)** — Live in-flight stream tracking via cache-line-padded `:atomics`, per-channel `max_streams` admission control, passive circuit breaking, and automatic `UNAVAILABLE` retries
+- **Graceful draining** — `GrpcConnectionPool.drain/1,2` and `GrpcConnectionPool.Drainer` child spec for zero-drop rolling deployments in OTP supervision trees
+- **Multi-adapter (`Gun` & `Mint`)** — Opens adapter connections directly (no redundant per-worker `GRPC.Client.Connection` orchestrators) and handles Mint HTTP/2 `GOAWAY` drain signals
+- **Proactive connection rotation** — Jittered `max_connection_age` make-before-break rotation to defeat L4 / Kubernetes HTTP/2 pod pinning
+- **Dynamic & elastic scaling** — Serialized `scale_up/2`, `scale_down/2`, `resize/2`, plus optional utilization-based autoscaling
+- **Crash-safe OTP supervision** — `:rest_for_one` recovery, `trap_exit` teardown, worker monitors, and instant `await_ready/2` waiter wakeups
+- **Rich telemetry** — Comprehensive pool and channel events with configurable hot-path sampling
 
 ## Architecture
 
 ```
-Pool.Supervisor (one_for_one)
-+-- PoolState (GenServer -- owns ETS, persistent_term setup)
-+-- Registry (health tracking)
-+-- DynamicSupervisor --> Workers
-+-- WorkerStarter (Task, temporary)
-+-- TelemetryReporter (GenServer, periodic status)
+Pool.Supervisor (:rest_for_one)
+├── Registry (connected worker tracking)
+├── PoolState (GenServer — owns ETS, padded :atomics, :persistent_term, await_ready waiters, monitors workers)
+├── DynamicSupervisor ──▶ Workers (direct Gun or Mint connections, trap_exit teardown)
+├── PoolCoordinator (GenServer — initial workers, serialized scaling, draining, autoscaling)
+└── TelemetryReporter (GenServer — periodic live status metrics)
 ```
 
 ### Hot Path
 
-```
-Pool.get_channel()
-  -> ETS.lookup(:channel_count)            # O(1)
-  -> persistent_term.get(strategy)         # O(1), zero-copy
-  -> Strategy.select (atomics.add_get)     # O(1), lock-free
-  -> ETS.lookup({:channel, index})         # O(1)
-  -> return channel                        # no GenServer!
-```
-
-### Design Decisions
-
-1. **Custom pool over NimblePool** — "no checkout" model where channels are returned directly. No checkout/checkin overhead.
-
-2. **ETS + atomics over GenServer.call** — Workers store channels in ETS on connect/disconnect. The hot path reads ETS directly with zero message passing.
-
-3. **Pluggable strategies** — Different workloads need different selection. Round-robin is default, but random avoids correlated hot-spotting and power-of-two handles uneven loads.
-
-4. **Separation of Concerns**:
-   - `Config`: Configuration management with strategy support
-   - `Worker`: Connection lifecycle, stores channels in ETS
-   - `Pool`: Zero-GenServer hot path, strategy dispatch
-   - `PoolState`: ETS ownership, persistent_term setup
-   - `Strategy`: Behaviour for pluggable selection
+- **`:ets` storage (default):**
+  ```
+  :persistent_term.get(:hot) -> :atomics.get(channel_count) -> Strategy.select -> :ets.lookup_element(tid, idx, 2)
+  ```
+- **`:persistent_term` storage (zero-copy for stable pools):**
+  ```
+  :persistent_term.get(:hot) -> :persistent_term.get(:channels) -> Strategy.select -> elem(channels, idx)
+  ```
 
 ## Installation
 
@@ -68,119 +51,271 @@ Add `grpc_connection_pool` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:grpc_connection_pool, "~> 0.5.2"},
-    {:grpc, "~> 1.0"},  # Required peer dependency
-    {:gun, "~> 2.4"}    # grpc >= 1.0 makes gun optional; the default Gun adapter needs it
+    {:grpc_connection_pool, "~> 0.6"},
+    {:grpc, "~> 1.1"},  # Required peer dependency
+    {:gun, "~> 2.7"}    # Default adapter (or use {:mint, "~> 1.12"} for Mint)
   ]
 end
 ```
 
-> **grpc 1.0:** this library targets grpc `~> 1.0`, which is client-only and makes
-> `:gun` an optional dependency. Since the pool uses the default Gun adapter, add
-> `:gun` explicitly. See the [Changelog](CHANGELOG.md) for the 0.5.0 migration notes
-> (telemetry event change, disconnect-detection rework).
->
-> **Why the gun floor is `~> 2.4`:** gun 2.4.0 added the `invalid_request_headers`
-> validation that mitigates CVE-2026-43966 (CRLF injection reachable through cowlib),
-> which has no cowlib-side fix. grpc 1.0 requires `gun ~> 2.4.0` anyway, so this only
-> makes the real floor explicit — gun 2.5.0 is out of range while you are on grpc 1.x.
->
-> **Do not start `GRPC.Client.Supervisor` yourself.** Pre-1.0 grpc documented adding
-> `{GRPC.Client.Supervisor, []}` to your supervision tree. In grpc 1.0 that module no
-> longer exists — `GRPC.Client.Supervisor` is only the registered *name* of a
-> `DynamicSupervisor` that grpc starts for you in its own application callback. Leaving
-> the old child spec in place fails at boot; see
+> **Do not start `GRPC.Client.Supervisor` yourself.** In `grpc >= 1.0`, `GRPC.Client.Supervisor`
+> is started automatically by grpc's application callback. Leaving a pre-1.0 `{GRPC.Client.Supervisor, []}`
+> child spec in your supervision tree fails at boot; see
 > [Troubleshooting](#boot-crash-stale-grpc-client-supervisor-child-spec).
 
 ## Quick Start
 
-### 1. Basic Usage
+### 1. Start a Pool (with Graceful Draining)
 
 ```elixir
-# Create configuration
-{:ok, config} = GrpcConnectionPool.Config.production(
-  host: "api.example.com",
-  port: 443,
-  pool_size: 5
-)
+defmodule MyApp.Application do
+  use Application
 
-# Start pool
-{:ok, _pid} = GrpcConnectionPool.start_link(config)
+  @impl true
+  def start(_type, _args) do
+    {:ok, config} =
+      GrpcConnectionPool.Config.production(
+        host: "api.example.com",
+        port: 443,
+        pool_name: MyApp.GrpcPool,
+        pool_size: 10,
+        strategy: :sharded_round_robin
+      )
 
-# Get a channel and make a gRPC call. get_channel/1 returns a channel
-# directly (no checkout/checkin) using the configured selection strategy.
-case GrpcConnectionPool.get_channel() do
-  {:ok, channel} ->
-    request = %MyService.ListRequest{}
-    MyService.Stub.list(channel, request)
+    children = [
+      {GrpcConnectionPool, config},
+      # Placed AFTER the pool so OTP drains in-flight RPCs BEFORE stopping the pool:
+      {GrpcConnectionPool.Drainer, pool: MyApp.GrpcPool, timeout: 15_000}
+    ]
 
-  {:error, :not_connected} ->
-    {:error, :unavailable}
+    Supervisor.start_link(children, strategy: :one_for_one, name: MyApp.Supervisor)
+  end
 end
 ```
 
-### 2. Local Development
+### 2. Execute RPCs
+
+#### Scoped Execution with `with_channel/2,3` (Recommended)
+
+`with_channel/2,3` is completely lock-free (zero GenServer calls) and tracks active in-flight streams in `:atomics`, enabling `:least_in_flight`, `:peak_ewma`, `max_streams`, passive circuit breaking, automatic retries, and exact graceful draining:
 
 ```elixir
-{:ok, config} = GrpcConnectionPool.Config.local(
-  host: "localhost",
-  port: 9090,
-  pool_size: 3
-)
+case GrpcConnectionPool.with_channel(MyApp.GrpcPool, [retry: true], fn channel ->
+       MyService.Stub.get_user(channel, %MyService.GetUserRequest{user_id: "123"})
+     end) do
+  {:ok, user} ->
+    handle_user(user)
 
-{:ok, _pid} = GrpcConnectionPool.start_link(config)
+  {:error, :not_connected} ->
+    {:error, :unavailable}
+
+  {:error, :draining} ->
+    {:error, :shutting_down}
+
+  {:error, :max_streams_reached} ->
+    {:error, :overloaded}
+
+  {:error, %GRPC.RPCError{} = err} ->
+    handle_grpc_error(err)
+end
 ```
+
+#### Direct Checkout-Free Execution with `get_channel/1,2`
+
+```elixir
+case GrpcConnectionPool.get_channel(MyApp.GrpcPool) do
+  {:ok, channel} ->
+    MyService.Stub.list(channel, %MyService.ListRequest{})
+
+  {:error, reason} ->
+    {:error, reason}
+end
+
+# Consistent-hash routing by partition key (works with any strategy):
+{:ok, channel} = GrpcConnectionPool.get_channel(MyApp.GrpcPool, key: tenant_id)
+```
+
+## Graceful Draining
+
+During rolling deploys or `SIGTERM` shutdown, stopping a pool abruptly terminates live HTTP/2 connections while RPCs may still be in flight. `GrpcConnectionPool` provides both a **function** (`GrpcConnectionPool.drain/1,2`) and a **supervision-tree child** (`GrpcConnectionPool.Drainer`).
+
+### Option 1: `GrpcConnectionPool.Drainer` in Your Application Supervision Tree (Recommended)
+
+OTP supervisors terminate children in **reverse start order**. Place `{GrpcConnectionPool.Drainer, ...}` **after** your pool(s) (and after any workers/endpoints that call the pool, or right after the pool depending on whether you want HTTP traffic to stop first):
+
+```elixir
+defmodule MyApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    {:ok, users_cfg} =
+      GrpcConnectionPool.Config.production(
+        host: "users.internal",
+        port: 443,
+        pool_name: MyApp.UsersPool,
+        pool_size: 8
+      )
+
+    {:ok, payments_cfg} =
+      GrpcConnectionPool.Config.production(
+        host: "payments.internal",
+        port: 443,
+        pool_name: MyApp.PaymentsPool,
+        pool_size: 8
+      )
+
+    children = [
+      # 1. Start gRPC pools first
+      {GrpcConnectionPool, users_cfg},
+      {GrpcConnectionPool, payments_cfg},
+
+      # 2. Place Drainer AFTER the pools.
+      #    On shutdown, OTP stops children in reverse order:
+      #    Endpoint stops -> Drainer drains both pools concurrently -> Pools stop & close sockets.
+      {GrpcConnectionPool.Drainer,
+       pools: [MyApp.UsersPool, MyApp.PaymentsPool],
+       timeout: 15_000},
+
+      # 3. Processes that send gRPC requests (e.g. Phoenix Endpoint / Broadway / Oban)
+      MyAppWeb.Endpoint
+    ]
+
+    Supervisor.start_link(children, strategy: :one_for_one, name: MyApp.Supervisor)
+  end
+end
+```
+
+`Drainer` automatically traps exits and sets its child spec `shutdown: timeout + 5_000` so the parent supervisor gives draining enough time to finish before continuing shutdown.
+
+### Option 2: Calling `GrpcConnectionPool.drain/2` in `c:Application.prep_stop/1`
+
+If you prefer orchestrating shutdown inside your `Application` callback (which runs **before** the supervision tree begins terminating):
+
+```elixir
+defmodule MyApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    {:ok, config} =
+      GrpcConnectionPool.Config.production(
+        host: "api.example.com",
+        pool_name: MyApp.GrpcPool
+      )
+
+    children = [{GrpcConnectionPool, config}]
+    Supervisor.start_link(children, strategy: :one_for_one, name: MyApp.Supervisor)
+  end
+
+  @impl true
+  def prep_stop(state) do
+    # Reject new checkouts with {:error, :draining} and wait up to 15s for active
+    # with_channel/2,3 RPCs to finish before OTP tears down the supervision tree.
+    GrpcConnectionPool.drain(MyApp.GrpcPool, timeout: 15_000)
+    state
+  end
+end
+```
+
+### What `drain/2` Does
+
+1. Flips a lock-free atomic draining flag — new `get_channel/1,2` and `with_channel/2,3` calls immediately return `{:error, :draining}`, and `status/1` reports `status: :draining`.
+2. Emits `[:grpc_connection_pool, :pool, :drain_start]`.
+3. Waits until all active `with_channel/2,3` RPCs finish (or `:timeout` elapses).
+4. Emits `[:grpc_connection_pool, :pool, :drain_complete]` with `duration` and `remaining_in_flight`.
+5. Returns `:ok` when fully drained, or `{:error, {:timeout, remaining}}` if calls remained open past `:timeout`. Pass `disconnect: true` if you also want `drain/2` to immediately terminate workers.
 
 ## Configuration
 
-### Configuration Options
-
-The library supports flexible configuration through `GrpcConnectionPool.Config`:
+### Full Configuration Reference
 
 ```elixir
-{:ok, config} = GrpcConnectionPool.Config.new([
-  endpoint: [
-    type: :production,           # :production, :local, or custom atom
-    host: "api.example.com",     # Required: gRPC server hostname
-    port: 443,                   # Required: gRPC server port  
-    ssl: [],                     # SSL options ([] for default SSL)
-    credentials: nil,            # Custom GRPC.Credential (overrides ssl)
-    interceptors: nil,           # List of gRPC client interceptors (modules)
-    retry_config: [              # Optional: retry configuration
-      max_attempts: 3,
-      base_delay: 1000,
-      max_delay: 5000
+{:ok, config} =
+  GrpcConnectionPool.Config.new(
+    endpoint: [
+      type: :production,                    # :production, :local, or custom atom
+      host: "api.example.com",              # Required (unless :endpoints is set)
+      port: 443,                            # Required (unless :endpoints is set)
+      # endpoints: [{"n1.internal", 443}, {"n2.internal", 443}],  # Optional multi-endpoint
+      ssl: GrpcConnectionPool.Config.default_production_ssl(),
+      credentials: nil,                     # Optional GRPC.Credential (overrides :ssl)
+      adapter: GRPC.Client.Adapters.Gun,    # or GRPC.Client.Adapters.Mint
+      adapter_opts: [],                     # Extra adapter options (retry: 0 is enforced)
+      interceptors: nil                     # List of client interceptors
+    ],
+    pool: [
+      size: 10,                             # Initial pool size (>= 1)
+      name: MyApp.GrpcPool,                 # Unique pool name
+      strategy: :sharded_round_robin,       # See "Connection Strategies" below
+      storage: :ets,                        # :ets (default) or :persistent_term (zero-copy)
+      max_streams: 100,                     # Optional per-channel concurrent stream cap
+      drain_timeout: 30_000,                # Default drain/2 timeout in ms
+      telemetry_interval: 5_000,            # Periodic :status event interval in ms
+      telemetry_sample_rate: 0,             # 0 = off (fastest), 1 = every call, N = 1-in-N
+      circuit_breaker: [                    # Optional passive outlier ejection (with_channel)
+        error_threshold: 5,
+        cooldown_ms: 10_000
+      ],
+      autoscaling: [                        # Optional elastic scaling (with_channel)
+        min_size: 2,
+        max_size: 20,
+        target_streams: 80,
+        scale_up_threshold: 0.75,
+        scale_down_threshold: 0.20,
+        check_interval_ms: 5_000,
+        cooldown_ms: 15_000
+      ]
+    ],
+    connection: [
+      keepalive: 30_000,                    # HTTP/2 keepalive interval in ms (or nil)
+      ping_interval: 25_000,                # Health check interval in ms (nil to disable)
+      health_check: true,                   # Enable periodic health checks
+      health_check_service: nil,            # Optional gRPC Health v1 service name (e.g. "")
+      max_connection_age: 300_000,          # Optional make-before-break rotation (ms)
+      max_connection_age_jitter: 0.2,       # ±20% jitter on rotation age
+      connect_timeout: 5_000,               # Per-attempt connect timeout in ms
+      backoff_min: 1_000,
+      backoff_max: 30_000,
+      max_reconnect_attempts: 5,
+      flap_window: 10_000,                  # Quick disconnects keep backoff escalating
+      suppress_connection_errors: false
     ]
-  ],
-  pool: [
-    size: 5,                     # Number of connections in pool
-    name: MyApp.GrpcPool,        # Pool name (must be unique)
-    strategy: :round_robin,      # :round_robin | :random | :power_of_two | CustomModule
-    telemetry_interval: 5_000,   # Interval (ms) for periodic :status events
-    telemetry_sample_rate: 1     # Per-call :get_channel event: 1 = every call,
-                                 # 0 = off, N = ~1-in-N (see Telemetry below)
-  ],
-  connection: [
-    keepalive: 30_000,           # HTTP/2 keepalive interval
-    ping_interval: 25_000,       # Ping interval to keep connections warm
-    health_check: true,          # Enable connection health monitoring
-    suppress_connection_errors: false  # Suppress connection-down logs (useful for GCP endpoints)
-  ]
-])
+  )
 ```
 
-> **High-throughput tip:** the `[:grpc_connection_pool, :pool, :get_channel]`
-> event fires on every `get_channel/1` by default. On very hot pools set
-> `telemetry_sample_rate: 0` (or a sampling factor `N`) and rely on the periodic
-> `[:grpc_connection_pool, :pool, :status]` event instead — this avoids a
-> per-call metadata-map allocation in the hot path.
+### Storage Backends (`:ets` vs `:persistent_term`)
 
-### Configuration from Environment
+- **`:ets` (default):** Uses `:ets.lookup_element/4` on integer keys with `channel.cred` stripped (avoiding copying TLS CA certificate bundles on every call) and `:atomics` for channel counts. Safe under any connection churn rate.
+- **`:persistent_term`:** Stores channels as a flat tuple in `:persistent_term` for **zero-copy, zero-ETS-lookup** reads (`elem(channels, idx)`). Best for stable long-lived production pools where disconnects are rare (avoid if connections flap frequently, since `:persistent_term.put/2` triggers a global GC of processes referencing the previous tuple).
 
-#### In `config/config.exs`:
+### Using the Mint Adapter
+
+`GrpcConnectionPool` supports both `GRPC.Client.Adapters.Gun` (default) and `GRPC.Client.Adapters.Mint` (add `{:mint, "~> 1.12"}` to your deps):
 
 ```elixir
-# Single service configuration
+{:ok, config} =
+  GrpcConnectionPool.Config.new(
+    endpoint: [
+      type: :production,
+      host: "api.example.com",
+      port: 443,
+      ssl: GrpcConnectionPool.Config.default_production_ssl(),
+      adapter: GRPC.Client.Adapters.Mint
+    ],
+    connection: [
+      keepalive: 30_000,
+      keepalive_tolerance: 3
+    ]
+  )
+```
+
+When Mint receives an HTTP/2 `GOAWAY` frame, the worker automatically performs a **make-before-break rotation** to replace the draining connection without dropping in-flight RPCs.
+
+### Configuration from Application Environment
+
+```elixir
+# config/config.exs
 config :my_app, GrpcConnectionPool,
   endpoint: [
     type: :production,
@@ -188,888 +323,142 @@ config :my_app, GrpcConnectionPool,
     port: 443,
     ssl: []
   ],
-  pool: [
-    size: 10,
-    name: MyApp.GrpcPool
-  ],
-  connection: [
-    ping_interval: 30_000
-  ]
+  pool: [size: 10, name: MyApp.GrpcPool, strategy: :sharded_round_robin]
 
-# Multiple service configuration
-config :my_app, :service_a,
-  endpoint: [type: :production, host: "service-a.example.com"],
-  pool: [size: 5, name: MyApp.ServiceA.Pool]
-
-config :my_app, :service_b, 
-  endpoint: [type: :production, host: "service-b.example.com"],
-  pool: [size: 8, name: MyApp.ServiceB.Pool]
-```
-
-## Complete Configuration Examples
-
-### Basic Production Configuration
-
-```elixir
-# For a production gRPC service with SSL
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :production,
-    host: "api.example.com",
-    port: 443,
-    ssl: []  # Use default SSL settings
-  ],
-  pool: [
-    size: 10,
-    name: MyApp.GrpcPool
-  ],
-  connection: [
-    keepalive: 30_000,     # Send keepalive every 30 seconds
-    ping_interval: 25_000,  # Ping every 25 seconds to keep warm
-    health_check: true
-  ]
-```
-
-### Local Development Configuration
-
-```elixir
-# For local development with a gRPC server (no SSL)
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :local,
-    host: "localhost", 
-    port: 9090
-  ],
-  pool: [
-    size: 3,  # Smaller pool for development
-    name: MyApp.DevPool
-  ]
-```
-
-### Test Environment with Emulator
-
-```elixir
-# For testing with Google Pub/Sub emulator or similar
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :test,
-    host: "localhost",
-    port: 8085,
-    retry_config: [
-      max_attempts: 3,
-      base_delay: 1000,
-      max_delay: 5000
-    ]
-  ],
-  pool: [
-    size: 2,  # Small pool for tests
-    name: MyApp.TestPool
-  ],
-  connection: [
-    ping_interval: nil  # Disable pinging in tests
-  ]
-```
-
-### Multiple Service Configuration
-
-```elixir
-# Configuration for multiple gRPC services
-config :my_app, :service_a,
-  endpoint: [
-    type: :production,
-    host: "service-a.example.com",
-    port: 443
-  ],
-  pool: [
-    size: 5,
-    name: MyApp.ServiceAPool
-  ]
-
-config :my_app, :service_b,  
-  endpoint: [
-    type: :production,
-    host: "service-b.example.com", 
-    port: 443
-  ],
-  pool: [
-    size: 8,
-    name: MyApp.ServiceBPool
-  ]
-```
-
-### Advanced SSL Configuration
-
-```elixir
-# Custom SSL configuration with client certificates
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :production,
-    host: "secure-api.example.com",
-    port: 443,
-    credentials: GRPC.Credential.new(ssl: [
-      verify: :verify_peer,
-      cacertfile: "/path/to/ca.pem",
-      certfile: "/path/to/client.pem", 
-      keyfile: "/path/to/client-key.pem"
-    ])
-  ]
-```
-
-### Environment-Specific Configuration
-
-```elixir
-# Different configurations per environment using Mix.env()
-case Mix.env() do
-  :prod ->
-    config :my_app, GrpcConnectionPool,
-      endpoint: [
-        type: :production,
-        host: "api.example.com",
-        port: 443
-      ],
-      pool: [size: 20]  # Large pool for production
-      
-  :dev ->
-    config :my_app, GrpcConnectionPool,
-      endpoint: [
-        type: :local,
-        host: "localhost", 
-        port: 9090
-      ],
-      pool: [size: 3]   # Small pool for development
-      
-  :test ->
-    config :my_app, GrpcConnectionPool,
-      endpoint: [
-        type: :test,
-        host: "localhost",
-        port: 8085
-      ],
-      pool: [size: 1],  # Minimal pool for tests
-      connection: [
-        ping_interval: nil  # No pinging needed in tests
-      ]
-end
-```
-
-#### Load from environment:
-
-```elixir
-# Single pool
+# Load at runtime:
 {:ok, config} = GrpcConnectionPool.Config.from_env(:my_app)
-
-# Multiple pools  
-{:ok, service_a_config} = GrpcConnectionPool.Config.from_env(:my_app, :service_a)
-{:ok, service_b_config} = GrpcConnectionPool.Config.from_env(:my_app, :service_b)
 ```
 
-### Runtime Configuration
+## Connection Strategies
 
-For configuration determined at runtime (e.g., from environment variables):
+| Strategy | Config | Mechanism | Best For |
+|----------|--------|-----------|----------|
+| **Round Robin** | `:round_robin` | Single global `:atomics` counter (default) | Strict sequential distribution |
+| **Sharded Round Robin** | `:sharded_round_robin` | Per-scheduler 64-byte-padded `:atomics` counters | High-concurrency multi-core nodes |
+| **Scheduler Affinity** | `:scheduler_affinity` | `rem(scheduler_id - 1, count)` — zero atomic writes | Lowest overhead when `pool_size` aligns with schedulers |
+| **Random** | `:random` | Uniform `:rand.uniform/1` | Breaking correlated caller patterns |
+| **Power of Two** | `:power_of_two` | Uniform P2C with cache-line-padded LFU counters & compaction sync | Uneven checkout-free workloads |
+| **Least In-Flight** | `:least_in_flight` | P2C over live active streams (`with_channel/2,3`) | Mixed fast unary + slow/streaming RPCs |
+| **Peak EWMA** | `:peak_ewma` | P2C weighted by `ewma_latency_us * (in_flight + 1)` | Avoiding slow/degraded backends |
+| **Consistent Hash** | `:consistent_hash` | Jump Consistent Hash (`key:` option or `self()`) | Partition/tenant affinity, HPACK locality |
 
-#### In `config/runtime.exs`:
+### Custom Strategies
 
-```elixir
-import Config
-
-if config_env() == :prod do
-  # Get configuration from environment variables
-  grpc_host = System.get_env("GRPC_HOST") || "api.example.com"
-  grpc_port = System.get_env("GRPC_PORT", "443") |> String.to_integer()
-  pool_size = System.get_env("GRPC_POOL_SIZE", "10") |> String.to_integer()
-  
-  config :my_app, GrpcConnectionPool,
-    endpoint: [
-      type: :production,
-      host: grpc_host,
-      port: grpc_port
-    ],
-    pool: [size: pool_size]
-end
-```
-
-## Adding to Supervisor Tree
-
-### Single Pool
+Implement `GrpcConnectionPool.Strategy` (with optional `select_with_context/3` and slot lifecycle hooks `on_slot_added/2`, `on_slot_removed/2`, `on_slot_moved/3`):
 
 ```elixir
-defmodule MyApp.Application do
-  use Application
-  
-  def start(_type, _args) do
-    # Load configuration
-    {:ok, config} = GrpcConnectionPool.Config.from_env(:my_app)
-    
-    children = [
-      # Your other services...
-      {GrpcConnectionPool, config}
-    ]
-    
-    opts = [strategy: :one_for_one, name: MyApp.Supervisor]
-    Supervisor.start_link(children, opts)
+defmodule MyApp.CustomStrategy do
+  @behaviour GrpcConnectionPool.Strategy
+
+  @impl true
+  def init(_pool_name, _pool_size), do: :ok
+
+  @impl true
+  def select(_state, channel_count, _ets_table) do
+    {:ok, :rand.uniform(channel_count) - 1}
   end
 end
 ```
 
-### Multiple Pools for Different Services
+## Pool Operations & Monitoring
 
 ```elixir
-defmodule MyApp.Application do
-  use Application
-  
-  def start(_type, _args) do
-    # Load configurations for different services
-    {:ok, service_a_config} = GrpcConnectionPool.Config.from_env(:my_app, :service_a)
-    {:ok, service_b_config} = GrpcConnectionPool.Config.from_env(:my_app, :service_b)
-    
-    children = [
-      # Your other services...
-      {GrpcConnectionPool, service_a_config},
-      {GrpcConnectionPool, service_b_config}
-    ]
-    
-    opts = [strategy: :one_for_one, name: MyApp.Supervisor]
-    Supervisor.start_link(children, opts)
-  end
-end
+# Wait for at least one connection (instant waiter wakeup — no polling)
+:ok = GrpcConnectionPool.await_ready(MyApp.GrpcPool, 5_000)
+
+# Inspect live status
+GrpcConnectionPool.status(MyApp.GrpcPool)
+# => %{
+#   pool_name: MyApp.GrpcPool,
+#   expected_size: 10,
+#   current_size: 10,
+#   in_flight: 3,
+#   status: :healthy   # :healthy | :degraded | :down | :draining
+# }
+
+# Dynamic scaling (serialized; scale_down prefers disconnected / idle workers)
+{:ok, 15} = GrpcConnectionPool.scale_up(MyApp.GrpcPool, 5)
+{:ok, 12} = GrpcConnectionPool.scale_down(MyApp.GrpcPool, 3)
+{:ok, 10} = GrpcConnectionPool.resize(MyApp.GrpcPool, 10)
+
+# Graceful drain + stop
+:ok = GrpcConnectionPool.drain(MyApp.GrpcPool, timeout: 15_000)
+:ok = GrpcConnectionPool.stop(MyApp.GrpcPool)
 ```
 
-### Manual Pool Configuration
+## Telemetry Events
 
-```elixir
-def start(_type, _args) do
-  # Create configurations programmatically
-  {:ok, user_service_config} = GrpcConnectionPool.Config.production(
-    host: "users.example.com",
-    pool_name: MyApp.UserService.Pool,
-    pool_size: 5
-  )
-  
-  {:ok, payment_service_config} = GrpcConnectionPool.Config.production(
-    host: "payments.example.com", 
-    pool_name: MyApp.PaymentService.Pool,
-    pool_size: 3
-  )
-  
-  children = [
-    {GrpcConnectionPool, user_service_config},
-    {GrpcConnectionPool, payment_service_config}
-  ]
-  
-  Supervisor.start_link(children, strategy: :one_for_one)
-end
-```
-
-### Complete Application Module Examples
-
-#### Single Pool Application
-
-```elixir
-# lib/my_app/application.ex
-defmodule MyApp.Application do
-  use Application
-  
-  def start(_type, _args) do
-    # Single pool from config
-    {:ok, config} = GrpcConnectionPool.Config.from_env(:my_app)
-    
-    children = [
-      # Your other processes...
-      {GrpcConnectionPool, config}
-    ]
-    
-    opts = [strategy: :one_for_one, name: MyApp.Supervisor]
-    Supervisor.start_link(children, opts)
-  end
-end
-```
-
-#### Multiple Pool Application
-
-```elixir
-# lib/my_app/application.ex  
-defmodule MyApp.Application do
-  use Application
-  
-  def start(_type, _args) do
-    # Load configurations for different services
-    {:ok, service_a_config} = GrpcConnectionPool.Config.from_env(:my_app, :service_a)  
-    {:ok, service_b_config} = GrpcConnectionPool.Config.from_env(:my_app, :service_b)
-    
-    children = [
-      # Your other services...
-      {GrpcConnectionPool, service_a_config},
-      {GrpcConnectionPool, service_b_config}
-    ]
-    
-    opts = [strategy: :one_for_one, name: MyApp.Supervisor]
-    Supervisor.start_link(children, opts)
-  end
-end
-```
-
-## Usage Examples
-
-### Basic Operations
-
-```elixir
-# Simple call against the default pool
-case GrpcConnectionPool.get_channel() do
-  {:ok, channel} ->
-    request = %MyService.GetUserRequest{user_id: "123"}
-
-    case MyService.Stub.get_user(channel, request) do
-      {:ok, user} -> IO.puts("Found user: #{user.name}")
-      {:error, error} -> IO.puts("gRPC error: #{inspect(error)}")
-    end
-
-  {:error, :not_connected} ->
-    IO.puts("Pool has no healthy connections")
-end
-```
-
-### Using Named Pools
-
-```elixir
-# Pass a pool name to get_channel/1 to target a specific pool
-with {:ok, channel} <- GrpcConnectionPool.get_channel(MyApp.UserService.Pool) do
-  UserService.Stub.get(channel, %UserService.GetRequest{id: "123"})
-end
-
-with {:ok, channel} <- GrpcConnectionPool.get_channel(MyApp.PaymentService.Pool) do
-  PaymentService.Stub.charge(channel, %PaymentService.ChargeRequest{amount: 1000})
-end
-```
-
-### Error Handling
-
-```elixir
-case GrpcConnectionPool.get_channel() do
-  {:ok, channel} ->
-    request = %MyService.CreateRequest{data: "important data"}
-
-    case MyService.Stub.create(channel, request) do
-      {:ok, result} ->
-        # Success case
-        handle_success(result)
-
-      {:error, %GRPC.RPCError{status: status, message: message}} ->
-        # gRPC-level error (service returned an error)
-        handle_grpc_error(status, message)
-    end
-
-  {:error, :not_connected} ->
-    # Pool has no healthy connections — also returned if the pool isn't
-    # started yet (get_channel/1 never raises).
-    handle_connection_error()
-end
-```
-
-### Custom SSL Configuration
-
-```elixir
-# For services requiring client certificates
-ssl_config = [
-  verify: :verify_peer,
-  cacertfile: "/path/to/ca.pem",
-  certfile: "/path/to/client.pem", 
-  keyfile: "/path/to/client-key.pem"
-]
-
-{:ok, config} = GrpcConnectionPool.Config.new([
-  endpoint: [
-    type: :production,
-    host: "secure-api.example.com",
-    port: 443,
-    ssl: ssl_config
-  ],
-  pool: [size: 5]
-])
-```
-
-### Using Custom gRPC Credentials
-
-```elixir
-# For advanced authentication scenarios
-credentials = GRPC.Credential.new(ssl: [
-  verify: :verify_peer,
-  cacerts: :public_key.cacerts_get()
-])
-
-{:ok, config} = GrpcConnectionPool.Config.new([
-  endpoint: [
-    type: :production,
-    host: "api.example.com", 
-    port: 443,
-    credentials: credentials  # Overrides ssl config
-  ]
-])
-```
-
-### Using gRPC Interceptors
-
-```elixir
-# Define interceptors for logging, authentication, metrics, etc.
-{:ok, config} = GrpcConnectionPool.Config.new([
-  endpoint: [
-    type: :production,
-    host: "api.example.com",
-    port: 443,
-    interceptors: [
-      MyApp.LoggingInterceptor,    # Log all requests/responses
-      MyApp.AuthInterceptor,        # Add authentication headers
-      MyApp.MetricsInterceptor      # Track metrics
-    ]
-  ],
-  pool: [size: 10]
-])
-
-# Interceptors are applied to all connections in the pool
-{:ok, _pid} = GrpcConnectionPool.start_link(config)
-```
-
-Interceptors are modules that implement the gRPC interceptor behavior and are applied to all gRPC calls made through channels from the pool. They can be used for:
-- Request/response logging
-- Authentication header injection
-- Metrics collection
-- Request/response transformation
-- Error handling and retry logic
-
-## Environment-Specific Usage
-
-### Development Environment
-
-```elixir
-# config/dev.exs
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :local,
-    host: "localhost",
-    port: 9090  # Local gRPC server
-  ],
-  pool: [size: 2],  # Smaller pool for development
-  connection: [
-    ping_interval: nil  # Disable pinging for local development
-  ]
-```
-
-### Test Environment with Emulators
-
-```elixir
-# config/test.exs
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :test,
-    host: "localhost",
-    port: 8085,  # Emulator port
-    retry_config: [
-      max_attempts: 3,
-      base_delay: 500,   # Faster retries for tests
-      max_delay: 2000
-    ]
-  ],
-  pool: [size: 1],  # Minimal pool for tests
-  connection: [
-    ping_interval: nil,  # No pinging needed in tests
-    health_check: false  # Disable health checks in tests
-  ]
-```
-
-### Production Environment
-
-```elixir
-# config/prod.exs  
-config :my_app, GrpcConnectionPool,
-  endpoint: [
-    type: :production,
-    host: "api.example.com",
-    port: 443,
-    ssl: []  # Use default SSL
-  ],
-  pool: [
-    size: 20,  # Large pool for production load
-    checkout_timeout: 10_000
-  ],
-  connection: [
-    keepalive: 30_000,
-    ping_interval: 25_000,
-    health_check: true
-  ]
-```
-
-## Advanced Features
-
-### Pool Monitoring
-
-```elixir
-# Check pool status
-status = GrpcConnectionPool.status()
-IO.inspect(status)  # %{pool_name: GrpcConnectionPool.Pool, status: :running}
-
-# Check specific pool
-status = GrpcConnectionPool.status(MyApp.UserService.Pool)
-```
-
-### Graceful Shutdown
-
-```elixir
-# Stop specific pool
-:ok = GrpcConnectionPool.stop(MyApp.UserService.Pool)
-
-# The pool will be automatically restarted by the supervisor if needed
-```
-
-### Telemetry Events
-
-The library emits telemetry events for observability. Attach handlers to monitor pool and connection behavior.
-
-#### Pool Events
+### Pool Events
 
 | Event | Measurements | Metadata |
 |-------|--------------|----------|
 | `[:grpc_connection_pool, :pool, :init]` | `pool_size` | `pool_name`, `endpoint` |
-| `[:grpc_connection_pool, :pool, :get_channel]` | _(none)_ | `pool_name`, `available_channels` (emitted per `telemetry_sample_rate`) |
+| `[:grpc_connection_pool, :pool, :get_channel]` | _(none)_ | `pool_name`, `available_channels` (gated by `telemetry_sample_rate`) |
 | `[:grpc_connection_pool, :pool, :scale_up]` | `duration`, `requested`, `succeeded`, `failed`, `new_size` | `pool_name` |
 | `[:grpc_connection_pool, :pool, :scale_down]` | `duration`, `requested`, `terminated`, `new_size` | `pool_name` |
-| `[:grpc_connection_pool, :pool, :status]` | `expected_size`, `current_size` | `pool_name` |
+| `[:grpc_connection_pool, :pool, :autoscale]` | `old_size`, `new_size`, `utilization` | `pool_name`, `direction` (`:scale_up` \| `:scale_down`) |
+| `[:grpc_connection_pool, :pool, :drain_start]` | `in_flight` | `pool_name` |
+| `[:grpc_connection_pool, :pool, :drain_complete]` | `duration`, `remaining_in_flight` | `pool_name` |
+| `[:grpc_connection_pool, :pool, :status]` | `expected_size`, `current_size`, `in_flight` | `pool_name` |
 
-#### Channel Events
+### Channel Events
 
 | Event | Measurements | Metadata |
 |-------|--------------|----------|
 | `[:grpc_connection_pool, :channel, :connected]` | `duration` | `pool_name` |
 | `[:grpc_connection_pool, :channel, :connection_failed]` | `duration` | `pool_name`, `error` |
 | `[:grpc_connection_pool, :channel, :disconnected]` | `duration` | `pool_name`, `reason` |
-| `[:grpc_connection_pool, :channel, :ping]` | `duration` | `pool_name`, `result` (`:ok` or `:error`) |
-| `[:grpc_connection_pool, :channel, :connection_down]` | - | `pool_name`, `reason` |
+| `[:grpc_connection_pool, :channel, :ping]` | `duration` | `pool_name`, `result` (`:ok` \| `:error`) |
+| `[:grpc_connection_pool, :channel, :connection_down]` | _(none)_ | `pool_name`, `reason` |
 | `[:grpc_connection_pool, :channel, :reconnect_scheduled]` | `delay_ms`, `attempt` | `pool_name`, `reason` |
+| `[:grpc_connection_pool, :channel, :rotated]` | _(none)_ | `pool_name`, `reason` (`:max_connection_age` \| `:goaway`) |
+| `[:grpc_connection_pool, :channel, :circuit_open]` | `cooldown_ms` | `pool_name`, `slot` |
 
-> **Changed in 0.5.0 (grpc 1.0):** the `:gun_down` and `:gun_error` events were
-> removed. Under grpc 1.0 the Gun adapter owns the socket in its own process and
-> those gun messages never reach the pool. A single adapter-agnostic
-> `:channel, :connection_down` event (metadata `pool_name`, `reason`) is now emitted
-> when the monitored connection process dies. The `:disconnected` and
-> `:reconnect_scheduled` events are unchanged. If you handled `:gun_down`/`:gun_error`,
-> switch to `:connection_down` (or `:disconnected`).
-
-#### Example: Attaching Telemetry Handlers
-
-```elixir
-# In your application startup
-:telemetry.attach_many(
-  "grpc-pool-handler",
-  [
-    [:grpc_connection_pool, :pool, :init],
-    [:grpc_connection_pool, :pool, :get_channel],
-    [:grpc_connection_pool, :channel, :connected],
-    [:grpc_connection_pool, :channel, :disconnected],
-    [:grpc_connection_pool, :channel, :reconnect_scheduled]
-  ],
-  &MyApp.Telemetry.handle_event/4,
-  nil
-)
-
-# Handler module
-defmodule MyApp.Telemetry do
-  require Logger
-
-  def handle_event([:grpc_connection_pool, :pool, :init], measurements, metadata, _config) do
-    Logger.info("Pool #{metadata.pool_name} initialized with #{measurements.pool_size} connections to #{metadata.endpoint}")
-  end
-
-  def handle_event([:grpc_connection_pool, :channel, :connected], measurements, metadata, _config) do
-    duration_ms = System.convert_time_unit(measurements.duration, :native, :millisecond)
-    Logger.debug("Channel connected for #{metadata.pool_name} in #{duration_ms}ms")
-  end
-
-  def handle_event([:grpc_connection_pool, :channel, :reconnect_scheduled], measurements, metadata, _config) do
-    Logger.warning("Reconnect scheduled for #{metadata.pool_name}: attempt #{measurements.attempt}, delay #{measurements.delay_ms}ms, reason: #{inspect(metadata.reason)}")
-  end
-
-  def handle_event(_event, _measurements, _metadata, _config), do: :ok
-end
-```
-
-### Connection Health
-
-The library automatically monitors connection health and replaces dead connections. You can also check worker status:
-
-```elixir
-# This is mainly for debugging - not needed in normal usage
-worker_pid = :poolex.checkout(MyApp.UserService.Pool)
-status = GrpcConnectionPool.Worker.status(worker_pid)  # :connected | :disconnected
-:poolex.checkin(MyApp.UserService.Pool, worker_pid)
-```
-
-## Testing
-
-### Unit Tests
+## Testing & Benchmarks
 
 ```bash
-mix test --exclude emulator
-```
-
-### Integration Tests with Emulator
-
-Start the Google Pub/Sub emulator (or any gRPC service emulator):
-
-```bash
-# Using Docker Compose (if available)
-docker-compose up -d
-
-# Or manually
-docker run --rm -p 8085:8085 google/cloud-sdk:emulators-pubsub \
-  /google-cloud-sdk/bin/gcloud beta emulators pubsub start \
-  --host-port=0.0.0.0:8085 --project=test-project
-```
-
-Run integration tests:
-
-```bash
-mix test --only emulator
-```
-
-Run all tests:
-
-```bash
+# Unit & real-socket tests (Cowboy h2c listener, no external services needed)
 mix test
+
+# Integration tests against Google Pub/Sub emulator
+docker-compose up -d
+mix test --only emulator
+
+# Hot-path & multi-core contention benchmarks
+mix run bench/get_channel_bench.exs
 ```
-
-### Testing in Your Application
-
-```elixir
-# In your test helper
-defmodule MyApp.TestHelper do
-  def start_test_pool do
-    {:ok, config} = GrpcConnectionPool.Config.local(
-      host: "localhost",
-      port: 8085,  # Your test service port
-      pool_size: 1
-    )
-    
-    {:ok, _pid} = GrpcConnectionPool.start_link(config, name: TestPool)
-  end
-  
-  def stop_test_pool do
-    GrpcConnectionPool.stop(TestPool)
-  end
-end
-
-# In your tests
-defmodule MyApp.GrpcTest do
-  use ExUnit.Case
-  
-  setup do
-    MyApp.TestHelper.start_test_pool()
-    on_exit(&MyApp.TestHelper.stop_test_pool/0)
-  end
-  
-  test "grpc operation works" do
-    assert {:ok, channel} = GrpcConnectionPool.get_channel(TestPool)
-    request = %MyService.EchoRequest{message: "ping"}
-    assert {:ok, _reply} = MyService.Stub.echo(channel, request)
-  end
-end
-```
-
-## Connection Strategies
-
-The pool supports pluggable channel selection strategies via the `GrpcConnectionPool.Strategy` behaviour.
-
-### Built-in Strategies
-
-| Strategy | Config | Description | Best For |
-|----------|--------|-------------|----------|
-| **Round Robin** | `:round_robin` | Lock-free atomics counter, cycles through channels sequentially | General use (default) |
-| **Random** | `:random` | Random channel selection via `:rand.uniform` | Avoiding correlated hot-spotting |
-| **Power of Two** | `:power_of_two` | Pick 2 random channels, choose least-frequently-used (lock-free atomics counters) | Uneven workloads |
-
-### Configuring a Strategy
-
-```elixir
-{:ok, config} = GrpcConnectionPool.Config.new(
-  endpoint: [host: "api.example.com", port: 443],
-  pool: [size: 10, strategy: :random]
-)
-```
-
-### Custom Strategies
-
-Implement the `GrpcConnectionPool.Strategy` behaviour:
-
-```elixir
-defmodule MyApp.WeightedStrategy do
-  @behaviour GrpcConnectionPool.Strategy
-
-  @impl true
-  def init(_pool_name, _pool_size) do
-    # Return any state — stored in :persistent_term
-    %{weights: [0.5, 0.3, 0.2]}
-  end
-
-  @impl true
-  def select(state, channel_count, _ets_table) do
-    # Must return {:ok, index} where 0 <= index < channel_count
-    {:ok, weighted_random(state.weights, channel_count)}
-  end
-
-  defp weighted_random(_weights, count), do: :rand.uniform(count) - 1
-end
-```
-
-Then use it:
-
-```elixir
-config = GrpcConnectionPool.Config.new(
-  pool: [strategy: MyApp.WeightedStrategy]
-)
-```
-
-### Strategy Performance
-
-Benchmarked with pool_size=10:
-
-| Strategy | Throughput | Avg Latency | Memory/call |
-|----------|-----------|-------------|-------------|
-| round_robin | 1.91M ips | 522 ns | 0.72 KB |
-| random | 1.87M ips | 534 ns | 1.05 KB |
-| power_of_two | 1.08M ips | 925 ns | 2.05 KB |
-
-## Performance Considerations
-
-### Pool Sizing
-
-- **Small services**: 3-5 connections per pool
-- **Medium load**: 5-10 connections per pool  
-- **High load**: 10-20+ connections per pool
-- **Multiple services**: Separate pools with appropriate sizing
-
-### Connection Settings
-
-```elixir
-config :my_app, GrpcConnectionPool,
-  connection: [
-    keepalive: 30_000,     # Keep connections alive (important for cloud services)
-    ping_interval: 25_000, # Ping before cloud timeouts (usually 60s)
-    health_check: true     # Enable automatic health monitoring
-  ]
-```
-
-### Monitoring
-
-Monitor pool performance using:
-- Connection establishment logs
-- Pool checkout timeouts
-- gRPC operation latencies
-- Connection health check failures
 
 ## Troubleshooting
 
-### Common Issues
-
-1. **`:noproc` errors**: Pool not started or wrong pool name
-2. **Connection timeouts**: Network issues or service unavailable
-3. **SSL errors**: Incorrect SSL configuration or certificates
-4. **Pool checkout timeouts**: Pool too small or slow operations
-
-### Debug Logging
-
-Enable debug logging to troubleshoot issues:
-
-```elixir
-# config/config.exs
-config :logger, level: :info
-
-# In your code
-require Logger
-Logger.info("Pool status: #{inspect(GrpcConnectionPool.status())}")
-```
-
-### Health Check Failures
-
-If you see frequent reconnections:
-
-1. Check network connectivity
-2. Verify service availability
-3. Adjust `ping_interval` and `keepalive` settings
-4. Check for firewall or load balancer timeouts
-
 ### Connection Error Messages with GCP Services
 
-GCP gRPC endpoints have hardcoded timeouts that periodically close connections, causing connection-down error messages. This is normal behavior and the connection pool will automatically replace the workers. To suppress these expected error messages:
+GCP gRPC endpoints periodically close idle or long-lived connections. Enable `max_connection_age` (proactive rotation before server deadlines) and/or suppress expected disconnect logs:
 
 ```elixir
 config :my_app, GrpcConnectionPool,
   endpoint: [
     type: :production,
-    host: "pubsub.googleapis.com",  # Or other GCP gRPC endpoints
-    port: 443
+    host: "pubsub.googleapis.com",
+    port: 443,
+    ssl: GrpcConnectionPool.Config.default_production_ssl()
   ],
   connection: [
-    suppress_connection_errors: true  # Suppress expected connection-down errors from GCP
+    max_connection_age: 1_800_000,
+    suppress_connection_errors: true
   ]
 ```
 
-The worker processes will still reconnect with backoff and the pool will automatically recover.
-
 ### Boot crash: stale grpc client supervisor child spec
 
-After upgrading to grpc 1.0 (i.e. `grpc_connection_pool ~> 0.5`), an application — or an
-intermediate library that wraps this pool — can fail to start with:
+After upgrading to `grpc >= 1.0`, an application with a leftover `{GRPC.Client.Supervisor, []}` child spec will fail to start with:
 
 ```
 ** (RuntimeError) The module GRPC.Client.Supervisor was given as a child to a
    supervisor but it does not exist
 ```
 
-This is *not* a version conflict and does not require pinning grpc back to 0.11.x. grpc
-1.0 removed the `GRPC.Client.Supervisor` module; the name now belongs to a
-`DynamicSupervisor` that grpc starts itself (in GRPC.Client.Application) when the `:grpc`
-application boots. The fix is to delete the manual child spec:
-
-```elixir
-children = [
-  MyApp.SomeCache,
-  # {GRPC.Client.Supervisor, []},   # <- remove: grpc 1.0 starts this itself
-  {GrpcConnectionPool, config}
-]
-```
-
-Nothing replaces it — the pool's channels are supervised by grpc under that name either
-way. Same applies in tests: `test/test_helper.exs` needs no manual supervisor start.
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Make your changes
-4. Add tests for your changes
-5. Run the test suite (`mix test`)
-6. Commit your changes (`git commit -m 'Add amazing feature'`)
-7. Push to the branch (`git push origin feature/amazing-feature`)
-8. Open a Pull Request
-
-### Development Setup
-
-```bash
-git clone https://github.com/nyo16/grpc_connection_pool.git
-cd grpc_connection_pool
-mix deps.get
-mix test
-```
+Delete the manual `{GRPC.Client.Supervisor, []}` entry from your supervision tree — `grpc` starts its own supervisor automatically.
 
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- Inspired by production requirements from Google Cloud Pub/Sub integration
-- Thanks to the Elixir gRPC community for the solid foundation
-
----
-
-**Documentation**: [https://hexdocs.pm/grpc_connection_pool](https://hexdocs.pm/grpc_connection_pool)  
-**Source Code**: [https://github.com/nyo16/grpc_connection_pool](https://github.com/nyo16/grpc_connection_pool)  
-**Issues**: [https://github.com/nyo16/grpc_connection_pool/issues](https://github.com/nyo16/grpc_connection_pool/issues)
-
+This project is licensed under the Apache License 2.0 — see [LICENSE](LICENSE) for details.
