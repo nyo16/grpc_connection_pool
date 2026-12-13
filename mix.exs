@@ -1,7 +1,7 @@
 defmodule GrpcConnectionPool.MixProject do
   use Mix.Project
 
-  @version "0.5.2"
+  @version "0.6.0"
   @source_url "https://github.com/nyo16/grpc_connection_pool"
 
   def project do
@@ -84,17 +84,23 @@ defmodule GrpcConnectionPool.MixProject do
         LICENSE: [title: "License"]
       ],
       groups_for_modules: [
-        Core: [GrpcConnectionPool, GrpcConnectionPool.Pool],
+        Core: [GrpcConnectionPool, GrpcConnectionPool.Pool, GrpcConnectionPool.Drainer],
         Configuration: [GrpcConnectionPool.Config],
         Strategies: [
           GrpcConnectionPool.Strategy,
           GrpcConnectionPool.Strategy.RoundRobin,
+          GrpcConnectionPool.Strategy.ShardedRoundRobin,
           GrpcConnectionPool.Strategy.Random,
-          GrpcConnectionPool.Strategy.PowerOfTwo
+          GrpcConnectionPool.Strategy.PowerOfTwo,
+          GrpcConnectionPool.Strategy.LeastInFlight,
+          GrpcConnectionPool.Strategy.PeakEwma,
+          GrpcConnectionPool.Strategy.SchedulerAffinity,
+          GrpcConnectionPool.Strategy.ConsistentHash
         ],
         Internal: [
           GrpcConnectionPool.Worker,
           GrpcConnectionPool.PoolState,
+          GrpcConnectionPool.PoolCoordinator,
           GrpcConnectionPool.Backoff
         ]
       ]

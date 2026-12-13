@@ -241,4 +241,83 @@ defmodule GrpcConnectionPool.ConfigTest do
       refute Keyword.has_key?(opts, :interceptors)
     end
   end
+
+  describe "config fixes and new options" do
+    test "ping_interval: nil disables pinging instead of falling back to 25_000" do
+      {:ok, config} =
+        Config.new(
+          endpoint: [type: :local, host: "localhost", port: 9090],
+          connection: [ping_interval: nil]
+        )
+
+      assert config.connection.ping_interval == nil
+    end
+
+    test "struct defaults include telemetry_sample_rate and storage" do
+      config = %Config{}
+      assert config.pool.telemetry_sample_rate == 1
+      assert config.pool.storage == :ets
+    end
+
+    test "rejects invalid pool size, storage, backoff range, and autoscaling thresholds" do
+      assert {:error, _} =
+               Config.new(
+                 endpoint: [type: :local, host: "localhost", port: 9090],
+                 pool: [size: 0]
+               )
+
+      assert {:error, _} =
+               Config.new(
+                 endpoint: [type: :local, host: "localhost", port: 9090],
+                 pool: [storage: :invalid]
+               )
+
+      assert {:error, _} =
+               Config.new(
+                 endpoint: [type: :local, host: "localhost", port: 9090],
+                 connection: [backoff_min: 5_000, backoff_max: 1_000]
+               )
+
+      assert {:error, _} =
+               Config.new(
+                 endpoint: [type: :local, host: "localhost", port: 9090],
+                 pool: [autoscaling: [min_size: 10, max_size: 2]]
+               )
+    end
+
+    test "supports multi-endpoint list and distributes workers across endpoints" do
+      {:ok, config} =
+        Config.new(
+          endpoint: [
+            type: :local,
+            endpoints: [{"node1.internal", 50_051}, {"node2.internal", 50_052}]
+          ]
+        )
+
+      {_adapter, ch0, _opts} = Config.build_channel_and_opts(config, 0)
+      {_adapter, ch1, _opts} = Config.build_channel_and_opts(config, 1)
+      {_adapter, ch2, _opts} = Config.build_channel_and_opts(config, 2)
+
+      assert {ch0.host, ch0.port} == {"node1.internal", 50_051}
+      assert {ch1.host, ch1.port} == {"node2.internal", 50_052}
+      assert {ch2.host, ch2.port} == {"node1.internal", 50_051}
+    end
+
+    test "supports Mint adapter and :persistent_term storage" do
+      {:ok, config} =
+        Config.new(
+          endpoint: [
+            type: :local,
+            host: "localhost",
+            port: 9090,
+            adapter: GRPC.Client.Adapters.Mint
+          ],
+          pool: [storage: :persistent_term, max_streams: 100]
+        )
+
+      assert config.endpoint.adapter == GRPC.Client.Adapters.Mint
+      assert config.pool.storage == :persistent_term
+      assert config.pool.max_streams == 100
+    end
+  end
 end
